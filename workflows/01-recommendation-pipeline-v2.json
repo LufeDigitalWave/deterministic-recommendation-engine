@@ -1,0 +1,138 @@
+{
+  "name": "Recommendation Pipeline V2 (5 etapas)",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "recommendation-pipeline/v2",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook-entry",
+      "name": "Webhook — Entrada",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [-1200, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Etapa 2: Normalização — Fuzzy match equipamento\nSELECT canonical FROM recsys.equipment_synonyms\nWHERE popular % $1 ORDER BY similarity(popular, $1) DESC LIMIT 1;",
+        "options": {
+          "queryReplacement": "={{ $json.equipment_input }}"
+        }
+      },
+      "id": "node-lookup-equipment",
+      "name": "Lookup Equipamento (pg_trgm)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [-960, -200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Etapa 2: Normalização — Restrição\nSELECT canonical_en, hard_filter, score_penalty, body_region\nFROM recsys.restrictions_synonyms\nWHERE popular % $1 ORDER BY similarity(popular, $1) DESC LIMIT 1;",
+        "options": {
+          "queryReplacement": "={{ $json.restriction_input }}"
+        }
+      },
+      "id": "node-lookup-restriction",
+      "name": "Lookup Restrição",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [-960, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Etapa 3 — Montar query de Filtros Hard\n// Princípio: segurança nunca relaxa. Equipamento e duração podem relaxar (Etapa 5).\nconst user = $input.first().json;\nconst restriction = $('Lookup Restrição').first().json;\nconst equipment = $('Lookup Equipamento (pg_trgm)').first().json;\n\nconst hardFilterClauses = [];\nif (restriction.hard_filter) {\n  // Item NUNCA aparece se age_segment do user bate com restriction\n  if (['pregnancy', 'postpartum'].includes(restriction.canonical_en)) {\n    hardFilterClauses.push(`metadata->>'age_segment' IN ('general', '${restriction.canonical_en === 'pregnancy' ? 'maternal' : 'postpartum'}')`);\n  }\n  // Princípio da precaução: confidence baixa → assume HIGH/COMPLEX\n  hardFilterClauses.push(`(extraction_confidence >= 0.7 OR (metadata->>'impact_level' = 'high' AND metadata->>'difficulty_technical' = 'complex'))`);\n}\n\n// Confidence mínima\nhardFilterClauses.push('extraction_confidence >= 0.5');\n\n// Equipamento (suporta lista)\nconst userEquip = user.equipment_disponivel || [];\nif (userEquip.length > 0) {\n  const equipList = userEquip.map(e => `'${e}'`).join(',');\n  hardFilterClauses.push(`metadata->'equipment' <@ jsonb_build_array(${equipList})`);\n}\n\n// Duração ± nivel_relaxamento\nconst nivel = user.nivel_relaxamento || 1;\nconst deltaMinutes = nivel <= 1 ? 5 : nivel <= 3 ? 10 : 15;\nconst durMin = (user.duration_preference || 30) - deltaMinutes;\nconst durMax = (user.duration_preference || 30) + deltaMinutes;\nhardFilterClauses.push(`duration_minutes BETWEEN ${durMin} AND ${durMax}`);\n\nconst query = `\n  SELECT id, title, instructor_id, duration_minutes, extraction_confidence,\n         metadata->>'instructor_id' AS instructor_id,\n         metadata\n  FROM recsys.content_catalog\n  WHERE is_active = true\n    AND ${hardFilterClauses.join(' AND ')}\n  LIMIT 500;\n`;\n\nreturn [{ json: { ...user, queryPrincipal: query, nivel_relaxamento: nivel } }];"
+      },
+      "id": "node-build-hard-query",
+      "name": "Etapa 3 — Filtros Hard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-720, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.queryPrincipal }}"
+      },
+      "id": "node-execute-hard",
+      "name": "Executar Filtro Hard",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [-480, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Etapa 5: Avaliar pool e decidir relaxamento\nconst pool = $input.all().map(i => i.json);\nconst user = $('Webhook — Entrada').first().json;\nconst nivel = user.nivel_relaxamento || 1;\nconst targetSize = (user.frequency || 4) * 5 * 2; // N_req * 2\n\nif (pool.length >= targetSize) {\n  return [{ json: { ...user, pool, nivel_alcancado: nivel, status: 'ok' } }];\n}\n\nif (nivel >= 5) {\n  // Catastrófico — usa fallback curado\n  return [{ json: { ...user, status: 'fallback', fallback_plan_id: process.env.FALLBACK_PLAN_ID || '00000000-0000-0000-0000-000000000fff' } }];\n}\n\n// Relaxa pro próximo nível\nreturn [{ json: { ...user, nivel_relaxamento: nivel + 1, status: 'relax' } }];"
+      },
+      "id": "node-evaluate-pool",
+      "name": "Avaliar Pool e Relaxamento",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-240, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Etapa 4: Scoring multilayer\n// S_final = max(0, S_obj + S_esf + S_pref - P) × M\nconst pool = $json.pool || [];\nconst user = $json;\n\n// Lookup pesos ativos via $node['Lookup Weights'].json (assumindo carregado antes)\nconst weights = {};\nfor (const w of ($('Lookup Weights').all() || [])) {\n  weights[`${w.json.category}.${w.json.weight_name}`] = parseFloat(w.json.value);\n}\n\n// Matriz objetivo × tipo (parcial — produção idealmente vem do banco)\nconst objMatrix = (objective, contentTags) => {\n  let max = 0;\n  for (const tag of contentTags) {\n    const key = `s_obj.${objective}_x_${tag}`;\n    if (weights[key] !== undefined) max = Math.max(max, weights[key]);\n  }\n  return max;\n};\n\nconst scored = pool.map(item => {\n  const meta = item.metadata || {};\n\n  // S_obj\n  const userObjective = (user.objective || 'fat_loss').toLowerCase();\n  const contentObjTags = meta.objective_tags || [];\n  const s_obj = objMatrix(userObjective, contentObjTags);\n\n  // S_esf — RPE diff\n  const rpeUser = user.rpe_solicitado || 6;\n  const rpeItem = parseInt(meta.rpe_estimate) || rpeUser;\n  const diff = Math.abs(rpeUser - rpeItem);\n  let s_esf = 0;\n  if (diff <= 2) s_esf = weights['s_esf.rpe_diff_0_to_2'] || 35;\n  else if (diff <= 4) s_esf = weights['s_esf.rpe_diff_3_to_4'] || 20;\n  else s_esf = weights['s_esf.rpe_diff_5_plus'] || 5;\n\n  // S_pref — preferência não declarada = peso máximo\n  let s_pref = weights['s_pref.undefined_pref'] || 15;\n  if (user.equipment_disponivel?.length > 0) {\n    const itemEquip = meta.equipment || [];\n    const match = itemEquip.some(e => user.equipment_disponivel.includes(e));\n    s_pref = match ? (weights['s_pref.equipment_exact'] || 8) : (weights['s_pref.equipment_adjacent'] || 3);\n  }\n\n  // P — penalty de restrições soft\n  const P = 0; // simplificado — produção: lookup em restrictions_synonyms.score_penalty\n\n  // M — multiplicador instrutor favorito\n  const M = (user.favorite_instructor_id && item.instructor_id === user.favorite_instructor_id)\n    ? (weights['m_trainer_bonus.multiplier'] || 1.10)\n    : (weights['m_trainer_bonus.default'] || 1.00);\n\n  const s_final = Math.max(0, s_obj + s_esf + s_pref - P) * M;\n\n  return { ...item, score: parseFloat(s_final.toFixed(2)), components: { s_obj, s_esf, s_pref, P, M } };\n});\n\nscored.sort((a, b) => b.score - a.score);\nreturn scored.map(s => ({ json: s }));"
+      },
+      "id": "node-scoring",
+      "name": "Etapa 4 — Scoring Multilayer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT category, weight_name, value FROM recsys.algorithm_weights WHERE is_active = true;"
+      },
+      "id": "node-lookup-weights",
+      "name": "Lookup Weights",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [-240, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Etapa 5: Periodização — N_req aulas em 5 semanas, alterna grupos musculares,\n// nunca 3 HIGH seguidos, recovery se freq > 4.\nconst items = $input.all().map(i => i.json);\nconst user = $('Webhook — Entrada').first().json;\nconst freq = user.frequency || 4;\nconst N_req = freq * 5;\nconst maxHighSeq = 2;\n\nconst plan = [];\nlet highSeq = 0;\nlet lastMuscleGroups = [];\n\nfor (const item of items) {\n  if (plan.length >= N_req) break;\n  const impact = (item.metadata && item.metadata.impact_level) || 'medium';\n  const muscle = (item.metadata && item.metadata.muscle_groups) || [];\n\n  if (impact === 'high' && highSeq >= maxHighSeq) continue;\n  if (lastMuscleGroups.length > 0 && muscle.some(m => lastMuscleGroups.includes(m))) {\n    // pula pra alternar grupo muscular\n    continue;\n  }\n\n  plan.push(item);\n  highSeq = impact === 'high' ? highSeq + 1 : 0;\n  lastMuscleGroups = muscle;\n}\n\nreturn [{ json: { plan, total: plan.length, target: N_req } }];"
+      },
+      "id": "node-periodization",
+      "name": "Etapa 5 — Periodização",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 0]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "node-respond",
+      "name": "Resposta",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [480, 0]
+    }
+  ],
+  "connections": {
+    "Webhook — Entrada": {
+      "main": [[
+        { "node": "Lookup Equipamento (pg_trgm)", "type": "main", "index": 0 },
+        { "node": "Lookup Restrição", "type": "main", "index": 0 }
+      ]]
+    },
+    "Lookup Equipamento (pg_trgm)": { "main": [[{ "node": "Etapa 3 — Filtros Hard", "type": "main", "index": 0 }]] },
+    "Lookup Restrição": { "main": [[{ "node": "Etapa 3 — Filtros Hard", "type": "main", "index": 0 }]] },
+    "Etapa 3 — Filtros Hard": { "main": [[{ "node": "Executar Filtro Hard", "type": "main", "index": 0 }]] },
+    "Executar Filtro Hard": { "main": [[{ "node": "Avaliar Pool e Relaxamento", "type": "main", "index": 0 }]] },
+    "Avaliar Pool e Relaxamento": { "main": [[{ "node": "Etapa 4 — Scoring Multilayer", "type": "main", "index": 0 }]] },
+    "Lookup Weights": { "main": [[{ "node": "Etapa 4 — Scoring Multilayer", "type": "main", "index": 0 }]] },
+    "Etapa 4 — Scoring Multilayer": { "main": [[{ "node": "Etapa 5 — Periodização", "type": "main", "index": 0 }]] },
+    "Etapa 5 — Periodização": { "main": [[{ "node": "Resposta", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" }
+}
